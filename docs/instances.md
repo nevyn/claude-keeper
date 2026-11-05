@@ -76,6 +76,17 @@ it sat in `~/Applications`, had a minimal Info.plist and a copied icon, and was 
 `lsregister`, and its instance showed Claude's plain icon. Which of those differences matters
 was not isolated, so keep launchers as `installLauncher` builds them.
 
+## Notifications
+
+Every instance, from Parall or from Claude Keeper, runs Claude.app's executable, so
+LaunchServices registers each one as `com.anthropic.claudefordesktop`. Notification Center files
+notifications by bundle ID, so all instances share one Notification Center entry, and a click
+goes to one instance whichever instance posted it. On Alecto (2026-11-05), clicks always went to
+the instance that launched last. Claude Keeper cannot change this: it has no hook into another
+app's notification responses. Only a copy of Claude.app with its own bundle ID would get its own
+entry. Such a copy breaks Anthropic's signature, so it would have to be re-signed after every
+Claude update and would lose its TCC grants each time.
+
 ## Data directories
 
 A Claude Keeper instance keeps its data in
