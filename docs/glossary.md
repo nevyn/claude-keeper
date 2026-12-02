@@ -13,6 +13,10 @@ Claude's binary with another data directory. Claude Keeper makes launchers with 
 Parall makes them too. See [instances.md](instances.md).
 *Avoid:* shortcut, clone, copy.
 
+**Duplicate**: one of two or more Claude processes that run on the same data directory. See
+[instances.md](instances.md).
+*Avoid:* extra instance, third instance.
+
 **Default instance**: `/Applications/Claude.app`, the one ShipIt relaunches. Prose aimed
 at Parall users may call it "unprefixed"; code may not.
 *Avoid:* unprefixed.

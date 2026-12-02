@@ -45,17 +45,23 @@ enum RouteDecision: Equatable {
 /// Decides where a link goes.
 /// - Parameters:
 ///   - instances: every instance name in discovery order (the default instance first).
-///   - running: the pid of each running instance, by name.
-///   - lastActive: what the agent last recorded; ignored unless that pid is still the named instance's process.
-func route(_ kind: LinkKind, instances: [String], running: [String: Int32], lastActive: LastActive?) -> RouteDecision {
+///   - running: the pids of each running instance, by name.
+///   - lastActive: what the agent last recorded; ignored unless that pid is still one of the named instance's processes.
+func route(_ kind: LinkKind, instances: [String], running: [String: [Int32]], lastActive: LastActive?) -> RouteDecision {
     let names = instances.filter { running[$0] != nil }
     if names.isEmpty { return .failOpen("no instance is running") }
-    let last = lastActive.flatMap { running[$0.name] == $0.pid ? $0.name : nil }
+    let last = lastActive.flatMap { running[$0.name]?.contains($0.pid) == true ? $0.name : nil }
     if names.count == 1 { return .deliver(names[0]) }
     switch kind {
     case .signIn: return last.map { .deliver($0) } ?? .failOpen("no last-active instance for a sign-in link")
     case .navigation: return .choose(names, preselected: last)
     }
+}
+
+/// The process that gets a link for the instance `name`: the last-active one, or else the oldest.
+func linkTarget(_ name: String, running: [String: [Int32]], lastActive: LastActive?) -> Int32? {
+    guard let pids = running[name] else { return nil }
+    return lastActive.flatMap { $0.name == name && pids.contains($0.pid) ? $0.pid : nil } ?? pids.first
 }
 
 /// The scheme, host and first path segment of a link, for logs. Sign-in links carry codes in the rest.
@@ -139,16 +145,18 @@ func linkSelftest() -> Int {
     check("code session is a navigation link", kind("claude://code/continue?session=last"), .navigation)
 
     let d = defaultName, p = "Claude (Private)", all = [d, p]
-    let both: [String: Int32] = [d: 10, p: 20]
+    let both: [String: [Int32]] = [d: [10], p: [20]]
     let lastP = LastActive(name: p, pid: 20, ts: 1)
     check("sign-in link goes to the last-active instance", route(.signIn, instances: all, running: both, lastActive: lastP), .deliver(p))
     check("sign-in link ignores a last-active pid that has been replaced",
           route(.signIn, instances: all, running: both, lastActive: LastActive(name: p, pid: 19, ts: 1)), .failOpen("no last-active instance for a sign-in link"))
-    check("sign-in link with one instance running goes there", route(.signIn, instances: all, running: [d: 10], lastActive: lastP), .deliver(d))
+    check("sign-in link with one instance running goes there", route(.signIn, instances: all, running: [d: [10]], lastActive: lastP), .deliver(d))
     check("navigation link asks, last-active preselected", route(.navigation, instances: all, running: both, lastActive: lastP), .choose(all, preselected: p))
     check("navigation link asks with nothing preselected", route(.navigation, instances: all, running: both, lastActive: nil), .choose(all, preselected: nil))
-    check("navigation link with one instance running goes there", route(.navigation, instances: all, running: [p: 20], lastActive: nil), .deliver(p))
+    check("navigation link with one instance running goes there", route(.navigation, instances: all, running: [p: [20]], lastActive: nil), .deliver(p))
     check("nothing running fails open", route(.navigation, instances: all, running: [:], lastActive: lastP), .failOpen("no instance is running"))
+    check("a link goes to the last-active duplicate", linkTarget(p, running: [p: [20, 21]], lastActive: LastActive(name: p, pid: 21, ts: 1)), 21)
+    check("a link goes to the oldest duplicate otherwise", linkTarget(p, running: [p: [20, 21]], lastActive: nil), 20)
     check("summary drops the query and the rest of the path", linkSummary(URL(string: "claude://claude.ai/mcp-auth-callback/sdk?code=secret")!), "claude://claude.ai/mcp-auth-callback")
 
     let describe = { (s: String) in chooserLinkDescription(URL(string: s)!) }

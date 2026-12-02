@@ -75,12 +75,12 @@ final class Router {
         let instances = discoverInstances(), running = runningInstances(instances)
         let lastActive = load(LastActive.self, from: lastActiveURL)
         switch route(LinkKind(url), instances: instances.map(\.name), running: running, lastActive: lastActive) {
-        case .deliver(let name): forward(url, to: name, pid: running[name]!)
+        case .deliver(let name): forward(url, to: name, pid: linkTarget(name, running: running, lastActive: lastActive)!)
         case .choose(let names, let preselected):
             let choices = names.compactMap { name in instances.first { $0.name == name } }
             Chooser.ask(link: url, instances: choices, preselected: preselected) { picked in
                 guard let picked else { log("dropped \(linkSummary(url))"); return self.finish() }
-                guard let pid = runningInstances([picked])[picked.name] else { return self.failOpen(url, "\(picked.name) quit while the chooser was up") }
+                guard let pid = linkTarget(picked.name, running: runningInstances([picked]), lastActive: lastActive) else { return self.failOpen(url, "\(picked.name) quit while the chooser was up") }
                 self.forward(url, to: picked.name, pid: pid)
             }
         case .failOpen(let reason): failOpen(url, reason)

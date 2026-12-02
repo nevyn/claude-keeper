@@ -22,10 +22,13 @@ Claude (Work).app/Contents/
 
 ```sh
 #!/bin/sh
-exec '/Applications/Claude.app/Contents/MacOS/Claude' '--user-data-dir=/Users/me/Library/Application Support/claude-keeper/instances/work' "$@"
+keeper='/Applications/Claude Keeper.app/Contents/MacOS/ClaudeKeeper'
+data='/Users/me/Library/Application Support/claude-keeper/instances/work'
+if [ -x "$keeper" ] && "$keeper" is-running "$data"; then exec "$keeper" bring-forward "$data"; fi
+exec '/Applications/Claude.app/Contents/MacOS/Claude' "--user-data-dir=$data" "$@"
 ```
 
-Both paths are single-quoted for `sh`, so any character in them is safe.
+The `if` line is the guard against duplicates; see below. All paths are single-quoted for `sh`, so any character in them is safe.
 
 `Info.plist` has `CFBundleIdentifier` `dev.nevyn.ClaudeKeeper.instance.<slug>`, `CFBundleName` and
 `CFBundleDisplayName` `Claude (Work)`, `CFBundleExecutable` `launcher`, `CFBundleIconFile`
@@ -75,6 +78,31 @@ LaunchServices lists the running process under Claude.app. A hand-made test laun
 it sat in `~/Applications`, had a minimal Info.plist and a copied icon, and was registered with
 `lsregister`, and its instance showed Claude's plain icon. Which of those differences matters
 was not isolated, so keep launchers as `installLauncher` builds them.
+
+The icon is not the pinned tile, though. On macOS 27 (gideon, 2026-12-02) the launcher was pinned to the
+Dock and the keeper had relaunched the instance with `open -n -g`. The instance got a second tile, and the
+Dock launched the launcher again. The pinned tile belonged to the process that the Dock had launched.
+
+## Duplicates
+
+Two Claude processes on one data directory are **duplicates**. Claude 18.19841.1 takes no
+single-instance lock on a normal launch (its data directory has no `SingletonLock`), so nothing in
+Claude prevents them. The first process
+holds the LevelDB locks; the second runs without them while both write the same config files.
+
+* The launcher script asks `ClaudeKeeper is-running <data dir>` before it launches Claude. If the
+  data directory is in use, it execs `ClaudeKeeper bring-forward <data dir>`, which activates the
+  running process and exits. Exec matters: macOS 14 and later let only the active app hand over
+  activation, and the launcher's process is the one that the Dock activates. With Claude Keeper gone,
+  the script launches Claude unguarded.
+* `bring-forward` also sends the reopen event that restores a minimized window, but only with an
+  Automation grant; it never prompts.
+* When the agent starts, it rewrites the script of every Claude Keeper launcher that differs from what
+  this version writes, which covers launchers from 0.5.0 and a moved Claude Keeper. It signs a copy and
+  swaps it in. If that fails, it logs the error; trashing the launcher and adding the instance again under
+  the same name keeps the data.
+* Parall launchers have no guard. The agent logs a warning for any duplicates, and an update quits every
+  process of the instance. It relaunches one.
 
 ## Notifications
 

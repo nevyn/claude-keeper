@@ -13,13 +13,15 @@ let requitInterval = 600.0        // wait before asking a refusing instance to q
 let settleDelay = 10.0            // grace after an install for ShipIt's own relaunch of the default instance
 let installTimeout = 180.0        // every instance down this long without an install means ShipIt gave up
 let attemptMaxAge = 12 * 3600.0   // an older update-attempt no longer obliges a relaunch
+let quitGrace = 60.0              // time for a process that wrote an update-attempt to finish quitting
 
 /// Contents of `update-attempt`, which Claude writes into its user-data dir when it quits itself to install an update,
 /// and which its next launch consumes. `ts` is in milliseconds.
 struct UpdateAttempt: Codable, Equatable { var fromVersion: String; var toVersion: String; var ts: Double }
 
 struct Observation {
-    var running: [String: Int32]
+    var running: [String: [Int32]]   // never an empty list; more than one pid means duplicates, see docs/instances.md
+    var started: [Int32: Double] = [:]   // when each running pid started, in seconds since 1970
     var attempts: [String: UpdateAttempt]
     var installed: String?        // CFBundleShortVersionString of /Applications/Claude.app; nil while ShipIt swaps it
     var idle: Double              // seconds since the last keyboard or mouse input
@@ -28,7 +30,7 @@ struct Observation {
 }
 
 enum Action: Equatable {
-    case quit([String: Int32])    // so that ShipIt can install; ShipIt waits until no process runs Claude.app's binary
+    case quit([String: [Int32]])  // so that ShipIt can install; ShipIt waits until no process runs Claude.app's binary
     case relaunch([String])       // the default instance first, since it cannot launch while another instance runs
 }
 
@@ -37,7 +39,7 @@ enum Action: Equatable {
 /// and leave that instance down. The model quits the rest once the user is idle and their sessions are quiet,
 /// then relaunches everything that the update or the keeper quit.
 struct UpdateModel: Codable, Equatable {
-    var quitByKeeper: [String: Int32] = [:]   // pid the keeper quit, per instance; owed a relaunch
+    var quitByKeeper: [String: [Int32]] = [:]   // pids the keeper quit, per instance; owed a relaunch
     var lastQuit: Double?
     var allDownSince: Double?
     var installedSince: Double?
@@ -48,9 +50,13 @@ struct UpdateModel: Codable, Equatable {
     /// Folds one observation into the model and returns what the keeper must do now, with a line for the log.
     mutating func step(_ o: Observation) -> (action: Action, note: String)? {
         guard let installed = o.installed else { return nil }
-        quitByKeeper = quitByKeeper.filter { name, pid in o.running[name].map { $0 == pid } ?? true }
+        quitByKeeper = quitByKeeper.filter { name, pids in (o.running[name] ?? []).allSatisfy(pids.contains) }
         relaunchTried = relaunchTried.filter { o.running[$0.key] == nil }
-        let fresh = o.attempts.filter { o.running[$0.key] == nil && o.now - $0.value.ts / 1000 <= attemptMaxAge }
+        let fresh = o.attempts.filter { name, attempt in
+            let written = attempt.ts / 1000, age = o.now - written
+            // A process older than the attempt is a duplicate of the one that quit, and it holds the update back.
+            return age <= attemptMaxAge && (o.running[name] ?? []).allSatisfy { age >= quitGrace && (o.started[$0] ?? o.now) < written }
+        }
         let blocking = fresh.filter { $0.value.fromVersion == installed && !abandoned.contains($0.value.toVersion) }
         let owed = Set(fresh.keys).union(quitByKeeper.keys).subtracting(o.running.keys)
 
@@ -76,7 +82,7 @@ struct UpdateModel: Codable, Equatable {
             guard o.idle >= idleThreshold, o.running.keys.allSatisfy(o.quiet.contains) else { return nil }
             if let last = lastQuit, o.now - last < requitInterval { return nil }
             lastQuit = o.now
-            for (name, pid) in o.running { quitByKeeper[name] = pid }
+            for (name, pids) in o.running { quitByKeeper[name] = pids }
             return (.quit(o.running), "\(blocking.keys.sorted()) quit to install \(target); quitting \(o.running.keys.sorted()) so that it can")
         }
         allDownSince = nil
@@ -215,17 +221,23 @@ func bsdInfo(_ pid: Int32) -> proc_bsdinfo? {
     return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? info : nil
 }
 
-/// Main process of every running instance, keyed by instance name. A process with `--user-data-dir` belongs to the
+/// Main processes of every running instance, oldest first, keyed by instance name. More than one means duplicates; see
+/// docs/instances.md. An instance that is not running has no entry. A process with `--user-data-dir` belongs to the
 /// instance with that directory; one without belongs to the HOME-override instance with its `HOME`, or else to the
 /// default instance.
-func runningInstances(_ instances: [Instance]) -> [String: Int32] {
-    var result: [String: Int32] = [:]
+func runningInstances(_ instances: [Instance]) -> [String: [Int32]] {
+    var result: [String: [Int32]] = [:]
     for pid in allPids() {
         guard executablePath(pid) == claudeExecutable, let process = processArgs(pid),
               let name = instanceName(of: process, among: instances) else { continue }
-        result[name] = pid
+        result[name, default: []].append(pid)
     }
-    return result
+    return result.mapValues { pids in pids.count == 1 ? pids : pids.map { ($0, startTime($0) ?? 0) }.sorted { $0.1 < $1.1 }.map(\.0) }
+}
+
+/// When `pid` started, in seconds since 1970; nil once it has exited.
+func startTime(_ pid: Int32) -> Double? {
+    bsdInfo(pid).map { Double($0.pbi_start_tvsec) + Double($0.pbi_start_tvusec) / 1e6 }
 }
 
 /// The instance that a Claude process belongs to, or nil for a helper process or an unknown instance.
@@ -260,15 +272,15 @@ final class SessionActivity {
         return Double(timebase.numer) / Double(timebase.denom) / 1e9
     }()
 
-    func sample(_ running: [String: Int32], now: Double) {
+    func sample(_ running: [String: [Int32]], now: Double) {
         var children: [Int32: [Int32]] = [:]
         for pid in allPids() { if let info = bsdInfo(pid) { children[Int32(info.pbi_ppid), default: []].append(pid) } }
         func subtree(_ root: Int32) -> [Int32] { [root] + (children[root] ?? []).flatMap(subtree) }
         var next: [Int32: Double] = [:]
-        for (name, main) in running {
+        for (name, mains) in running {
             var covered = Set<Int32>(), found: [Session] = []
             var latest = lastActive[name] ?? now
-            for root in subtree(main) where !covered.contains(root) && (executablePath(root)?.contains("/claude-code/") ?? false) {
+            for root in mains.flatMap(subtree) where !covered.contains(root) && (executablePath(root)?.contains("/claude-code/") ?? false) {
                 let pids = subtree(root)
                 covered.formUnion(pids)
                 var used = 0.0
@@ -431,6 +443,7 @@ final class Keeper {
     var lastActive = load(LastActive.self, from: lastActiveURL)
     let activity = SessionActivity()
     var tick = 0
+    var duplicates: [String: [Int32]] = [:]
     let ownBundle: URL? = Bundle.main.bundleURL.pathExtension == "app" ? Bundle.main.bundleURL : nil
     var schemeRetryAfter = 0.0
     let started = Date().timeIntervalSince1970
@@ -443,6 +456,7 @@ final class Keeper {
         if CGPreflightPostEventAccess() { log("post-event access granted") }
         else { log("warning: \(SwitchError.noPostEventAccess); instances will relaunch on the current desktop") }
         log("link routing \(linkRoutingOn ? "on" : "off")\(ownBundle == nil ? "; not running from an app bundle, so the agent leaves the \(linkScheme):// handler alone" : "")")
+        if ownBundle != nil { updateLaunchers() }
         let watch = BundleWatch()
         while true {
             autoreleasepool {  // no run loop drains the pool, so each tick's autoreleased objects would live forever
@@ -454,6 +468,7 @@ final class Keeper {
                 if tick % 60 == 0 { instances = discoverInstances(); donation = load(DonationState.self, from: donationStateURL) ?? DonationState() }
                 let now = Date().timeIntervalSince1970
                 let running = runningInstances(instances)
+                reportDuplicates(running)
                 recordLastActive(running, now: now)
                 keepScheme(now: now)
                 checkForUpdatesIfDue(now: now)
@@ -461,6 +476,7 @@ final class Keeper {
                 if tick % 5 == 0 { activity.sample(running, now: now); recordPlacements(running) }
                 let observation = Observation(
                     running: running,
+                    started: running.values.joined().reduce(into: [:]) { $0[$1] = startTime($1) },
                     attempts: instances.reduce(into: [:]) { $0[$1.name] = $1.updateAttempt },
                     installed: installedVersion(), idle: userIdleSeconds(), quiet: activity.quiet(now: now), now: now)
                 let before = model
@@ -479,18 +495,28 @@ final class Keeper {
         }
     }
 
-    func recordPlacements(_ running: [String: Int32]) {
+    /// Logs a warning when an instance gains or changes duplicates. The keeper leaves them running, since either may hold
+    /// unsaved work; an update quits them all.
+    func reportDuplicates(_ running: [String: [Int32]]) {
+        let now = running.filter { $0.value.count > 1 }
+        for (name, pids) in now.sorted(by: { $0.key < $1.key }) where duplicates[name] != pids {
+            log("warning: \(name) runs as \(pids.count) processes (pids \(pids.map(String.init).joined(separator: ", "))) that share one data directory; quit all of them and open it again")
+        }
+        duplicates = now
+    }
+
+    func recordPlacements(_ running: [String: [Int32]]) {
         var changed = false
-        for (name, pid) in running {
-            if let p = windowPlacement(pid: pid), placements[name] != p { placements[name] = p; changed = true }
+        for (name, pids) in running {
+            if let p = pids.lazy.compactMap(windowPlacement).first, placements[name] != p { placements[name] = p; changed = true }
         }
         if changed { save(placements, to: placementsURL) }
     }
 
     /// Saves the frontmost instance to `lastActiveURL` when it changes, for the router; see docs/link-routing.md.
-    func recordLastActive(_ running: [String: Int32], now: Double) {
+    func recordLastActive(_ running: [String: [Int32]], now: Double) {
         guard let pid = frontmostWindowOwner(),
-              let name = running.first(where: { $0.value == pid })?.key,
+              let name = running.first(where: { $0.value.contains(pid) })?.key,
               lastActive?.name != name || lastActive?.pid != pid else { return }
         lastActive = LastActive(name: name, pid: pid, ts: now)
         save(lastActive, to: lastActiveURL)
@@ -550,8 +576,8 @@ final class Keeper {
     }
 
     /// Quits each instance the way Cmd-Q does, falling back to SIGTERM.
-    func quit(_ targets: [String: Int32]) {
-        for (name, pid) in targets.sorted(by: { $0.key < $1.key }) {
+    func quit(_ targets: [String: [Int32]]) {
+        for (name, pid) in targets.sorted(by: { $0.key < $1.key }).flatMap({ name, pids in pids.map { (name, $0) } }) {
             if let app = NSRunningApplication(processIdentifier: pid), app.terminate(), waitForExit(pid, timeout: 60) { log("quit \(name) (pid \(pid))"); continue }
             log("warning: \(name) (pid \(pid)) ignored the quit request for 60 s; sending SIGTERM")
             kill(pid, SIGTERM)
@@ -574,12 +600,12 @@ final class Keeper {
             catch { canSwitch = false; log("error: cannot move to desktop \(target.desktop) for \(name): \(error)") }
         }
         let running = runningInstances(instances)
-        if let pid = running[defaultName], running.count == 1, let target = placements[defaultName],
+        if let pids = running[defaultName], pids.count == 1, let pid = pids.first, running.count == 1, let target = placements[defaultName],
            let started = bsdInfo(pid)?.pbi_start_tvsec, Date().timeIntervalSince1970 - Double(started) < 120 {
             go(target, for: defaultName)
             if canSwitch, let actual = waitForWindow(pid: pid, timeout: 20), actual.spaceID != target.spaceID {
                 log("\(defaultName) opened on desktop \(actual.desktop) instead of \(target.desktop); restarting it there")
-                quit([defaultName: pid])
+                quit([defaultName: [pid]])
                 if runningInstances(instances)[defaultName] == nil { launch(defaultName, locked: false) }
             }
         }
@@ -607,7 +633,7 @@ final class Keeper {
         let deadline = Date() + 60
         var pid: Int32?
         while Date() < deadline {
-            pid = runningInstances(instances)[name]
+            pid = runningInstances(instances)[name]?.first
             if let pid, locked { log("launched \(name) (pid \(pid)) while the screen is locked"); return }
             if let pid, let p = windowPlacement(pid: pid) { log("launched \(name) (pid \(pid)) on desktop \(p.desktop)"); return }
             Thread.sleep(forTimeInterval: 0.25)
@@ -658,7 +684,7 @@ func selftest() -> Int32 {
     func check(_ label: String, _ ticks: [Tick], expect: [(Double, Action)]) {
         var m = UpdateModel()
         let got = ticks.compactMap { t in
-            m.step(Observation(running: t.running, attempts: t.attempts, installed: t.installed, idle: t.idle, quiet: t.quiet, now: t.now)).map { (t.now, $0.action) }
+            m.step(Observation(running: t.running.mapValues { [$0] }, attempts: t.attempts, installed: t.installed, idle: t.idle, quiet: t.quiet, now: t.now)).map { (t.now, $0.action) }
         }
         if got.map(\.0) == expect.map(\.0) && got.map(\.1) == expect.map(\.1) { print("ok   \(label)") }
         else { failures += 1; print("FAIL \(label): expected \(expect), got \(got)") }
@@ -671,13 +697,13 @@ func selftest() -> Int32 {
         (301, [:], [p: attempt], from, 400, []),
         (305, [d: 3], [p: attempt], "3.2", 400, []),
         (315, [d: 3], [p: attempt], "3.2", 400, []),
-    ], expect: [(300, .quit([d: 1])), (315, .relaunch([p]))])
+    ], expect: [(300, .quit([d: [1]])), (315, .relaunch([p]))])
     check("ShipIt does not relaunch default either", [
         (300, [d: 1], [p: attempt], from, 400, quietDefault),
         (301, [:], [p: attempt], from, 400, []),
         (305, [:], [p: attempt], "3.2", 400, []),
         (315, [:], [p: attempt], "3.2", 400, []),
-    ], expect: [(300, .quit([d: 1])), (315, .relaunch([d, p]))])
+    ], expect: [(300, .quit([d: [1]])), (315, .relaunch([d, p]))])
     check("install already done when the attempt is first seen", [
         (100, [:], [p: attempt], "3.2", 0, []),
         (102, [d: 3], [p: attempt], "3.2", 0, []),
@@ -700,7 +726,7 @@ func selftest() -> Int32 {
         (300, [d: 1], [p: attempt], from, 400, quietDefault),
         (400, [d: 1], [p: attempt], from, 400, quietDefault),
         (300 + requitInterval, [d: 1], [p: attempt], from, 400, quietDefault),
-    ], expect: [(300, .quit([d: 1])), (300 + requitInterval, .quit([d: 1]))])
+    ], expect: [(300, .quit([d: [1]])), (300 + requitInterval, .quit([d: [1]]))])
     check("ShipIt never installs: relaunch on the old version, then stop quitting for that version", [
         (300, [d: 1], [p: attempt], from, 400, quietDefault),
         (301, [:], [p: attempt], from, 400, []),
@@ -708,7 +734,7 @@ func selftest() -> Int32 {
         (500, [d: 2], [:], from, 400, quietDefault),
         (2000, [d: 2], [p: attempt], from, 400, quietDefault),
         (2010, [d: 2], [p: attempt], from, 400, quietDefault),
-    ], expect: [(300, .quit([d: 1])), (301 + installTimeout, .relaunch([d, p])), (2010, .relaunch([p]))])
+    ], expect: [(300, .quit([d: [1]])), (301 + installTimeout, .relaunch([d, p])), (2010, .relaunch([p]))])
     check("user quits the remaining instance themselves", [
         (100, [d: 1], [p: attempt], from, 5, busy),
         (110, [:], [p: attempt], from, 5, []),
@@ -725,20 +751,47 @@ func selftest() -> Int32 {
     do {
         var m = UpdateModel()
         let ticks: [Observation] = [
-            Observation(running: [p: 1], attempts: [d: attempt], installed: from, idle: 400, quiet: [p], now: 300),
+            Observation(running: [p: [1]], attempts: [d: attempt], installed: from, idle: 400, quiet: [p], now: 300),
             Observation(running: [:], attempts: [d: attempt], installed: from, idle: 400, quiet: [], now: 301),
-            Observation(running: [d: 2], attempts: [:], installed: from, idle: 400, quiet: [], now: 303),
-            Observation(running: [d: 2], attempts: [:], installed: from, idle: 400, quiet: [], now: 313),
+            Observation(running: [d: [2]], attempts: [:], installed: from, idle: 400, quiet: [], now: 303),
+            Observation(running: [d: [2]], attempts: [:], installed: from, idle: 400, quiet: [], now: 313),
         ]
         let notes = ticks.compactMap { m.step($0) }
         let label = "attempt consumed without an install: relaunch, and say it did not install"
         if notes.count == 2, notes[1].action == .relaunch([p]), notes[1].note.contains("did not install") { print("ok   \(label)") }
         else { failures += 1; print("FAIL \(label): got \(notes)") }
     }
+    func checkSteps(_ label: String, _ observations: [Observation], expect: [Action]) {
+        var m = UpdateModel()
+        let got = observations.compactMap { m.step($0)?.action }
+        if got == expect { print("ok   \(label)") } else { failures += 1; print("FAIL \(label): expected \(expect), got \(got)") }
+    }
+    let late = attempt.ts / 1000 + quitGrace
+    func duplicated(_ now: Double, _ running: [String: [Int32]], started: [Int32: Double], installed: String = from, attempts: [String: UpdateAttempt]) -> Observation {
+        Observation(running: running, started: started, attempts: attempts, installed: installed, idle: 400, quiet: [d, p], now: now)
+    }
+    checkSteps("a duplicate of the instance that quit to update is quit too, then one process is relaunched", [
+        duplicated(late - 1, [p: [2]], started: [2: 50], attempts: [p: attempt]),
+        duplicated(late, [p: [2]], started: [2: 50], attempts: [p: attempt]),
+        duplicated(late + 1, [:], started: [:], attempts: [p: attempt]),
+        duplicated(late + 5, [:], started: [:], installed: "3.2", attempts: [p: attempt]),
+        duplicated(late + 15, [:], started: [:], installed: "3.2", attempts: [p: attempt]),
+    ], expect: [.quit([p: [2]]), .relaunch([p])])
+    checkSteps("every duplicate is quit at once for another instance's update", [
+        duplicated(late, [p: [2, 3]], started: [2: 50, 3: 60], attempts: [d: attempt]),
+        duplicated(late + 1, [p: [3]], started: [3: 60], attempts: [d: attempt]),
+        duplicated(late + 2, [:], started: [:], attempts: [d: attempt]),
+        duplicated(late + 5, [d: [4]], started: [4: late + 4], installed: "3.2", attempts: [:]),
+        duplicated(late + 15, [d: [4]], started: [4: late + 4], installed: "3.2", attempts: [:]),
+    ], expect: [.quit([p: [2, 3]]), .relaunch([p])])
+    checkSteps("an attempt older than the running process does not block", [
+        duplicated(late, [p: [2]], started: [2: attempt.ts / 1000 + 5], attempts: [p: attempt]),
+    ], expect: [])
     failures += linkSelftest()
     failures += updateSelftest()
     failures += donationSelftest()
     failures += instanceSelftest()
+    failures += launcherGuardSelftest()
     return failures == 0 ? 0 : 1
 }
 
@@ -757,9 +810,10 @@ case "status":
     print("\(linkScheme):// handler: \(schemeHandler()?.path ?? "none")")
     print("last active: \(load(LastActive.self, from: lastActiveURL).map { "\($0.name) (pid \($0.pid), \(Int(Date().timeIntervalSince1970 - $0.ts)) s ago)" } ?? "-")")
     for i in instances {
-        let window = running[i.name].flatMap { windowPlacement(pid: $0) }.map { "desktop \($0.desktop)" } ?? "-"
+        let pids = running[i.name] ?? []
+        let window = pids.lazy.compactMap(windowPlacement).first.map { "desktop \($0.desktop)" } ?? "-"
         let attempt = i.updateAttempt.map { " update-attempt \($0.fromVersion) -> \($0.toVersion)" } ?? ""
-        print("\(i.name): pid \(running[i.name].map(String.init) ?? "not running"), window \(window), saved \(saved[i.name].map { "desktop \($0.desktop)" } ?? "-")\(attempt)")
+        print("\(i.name): pid \(pids.isEmpty ? "not running" : pids.map(String.init).joined(separator: ", "))\(pids.count > 1 ? " (DUPLICATES)" : ""), window \(window), saved \(saved[i.name].map { "desktop \($0.desktop)" } ?? "-")\(attempt)")
     }
     let activity = SessionActivity()
     let t0 = Date().timeIntervalSince1970
@@ -783,6 +837,12 @@ case "restore":
     let keeper = Keeper(), names = Array(CommandLine.arguments.dropFirst(2))
     keeper.relaunch(names.isEmpty ? keeper.instances.map(\.name) : names)
 case "version", "--version": print(version)
+case "is-running":  // for launchers; the exit status is the answer
+    guard let dataDir = CommandLine.arguments.dropFirst(2).first else { print("usage: claude-keeper is-running <data directory>"); exit(2) }
+    exit(claudeProcess(usingDataDir: dataDir) == nil ? 1 : 0)
+case "bring-forward":
+    guard let dataDir = CommandLine.arguments.dropFirst(2).first else { print("usage: claude-keeper bring-forward <data directory>"); exit(2) }
+    MainActor.assumeIsolated { runBringForward(dataDir: dataDir) }
 case "check-for-updates": MainActor.assumeIsolated { runUpdateCheck() }
 case "donation-reminder": MainActor.assumeIsolated { runDonationReminder() }
 case "run":
@@ -803,6 +863,6 @@ case "snapshot":
     let url = URL(fileURLWithPath: dir)
     MainActor.assumeIsolated { renderSnapshots(to: url); renderChooserSnapshots(to: url); renderDonationReminderSnapshots(to: url); renderAddInstanceSnapshots(to: url) }
 case "help", "--help", "-h":
-    print("usage: claude-keeper [run | status | agent [on | off] | selftest | switch <n> | restore [instance...] | snapshot <dir> | check-for-updates | donation-reminder | version]; with no arguments, opens the setup window")
+    print("usage: claude-keeper [run | status | agent [on | off] | selftest | switch <n> | restore [instance...] | snapshot <dir> | is-running <data dir> | bring-forward <data dir> | check-for-updates | donation-reminder | version]; with no arguments, opens the setup window")
 default: MainActor.assumeIsolated { runApp() }
 }
