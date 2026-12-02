@@ -68,7 +68,7 @@ struct SetupState: Equatable {
 /// TCC keys the grant on Claude's bundle ID, so it covers every instance.
 func firstRunningInstance(_ instances: [Instance]) -> Int32? {
     let running = runningInstances(instances)
-    return instances.lazy.compactMap { running[$0.name] }.first
+    return instances.lazy.compactMap { running[$0.name]?.first }.first
 }
 
 /// Shows the Automation prompt against the first running instance if the user has not answered it, and blocks until

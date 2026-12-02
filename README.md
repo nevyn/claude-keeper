@@ -47,7 +47,8 @@ Every second, the keeper compares what runs with what should run:
    (`{"fromVersion", "toVersion", "ts"}`) into that instance's user-data dir, and the next
    launch consumes the file. An instance that is down with that file present (and less than
    12 hours old) quit for an update, so it is owed a relaunch. An explicit quit (Cmd-Q) writes
-   no such file, and the instance stays quit.
+   no such file, and the instance stays quit. If a second process of the same instance still runs a
+   minute after that file was written, and started before it, that process blocks the install too.
 2. While the installed version still equals an owed attempt's `fromVersion`, whatever instances
    still run are blocking the install. Once nobody has touched the keyboard or mouse for
    5 minutes and those instances' Claude Code sessions have been quiet for 5 minutes, the keeper

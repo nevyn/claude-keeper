@@ -148,9 +148,17 @@ func launcherDirectory() -> String {
 func shellQuoted(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
 /// The launcher's executable. It replaces itself with Claude, so no launcher process stays behind and the instance's
-/// process is Claude's own binary, which `runningInstances` and ShipIt look for.
-func launcherScript(executable: String, dataDir: String) -> String {
-    "#!/bin/sh\nexec \(shellQuoted(executable)) \(shellQuoted("--user-data-dir=" + dataDir)) \"$@\"\n"
+/// process is Claude's own binary, which `runningInstances` and ShipIt look for. If a Claude already uses `dataDir`, it
+/// replaces itself with `keeper`, which brings that Claude forward. Without `keeper` it always launches Claude.
+func launcherScript(executable: String, dataDir: String, keeper: String) -> String {
+    """
+    #!/bin/sh
+    keeper=\(shellQuoted(keeper))
+    data=\(shellQuoted(dataDir))
+    if [ -x "$keeper" ] && "$keeper" is-running "$data"; then exec "$keeper" bring-forward "$data"; fi
+    exec \(shellQuoted(executable)) "--user-data-dir=$data" "$@"
+
+    """
 }
 
 /// The launcher's Info.plist. Copies every `NS*UsageDescription` key and `LSMinimumSystemVersion` from Claude's, so
@@ -304,12 +312,17 @@ func buildLauncher(_ plan: LauncherPlan, claude: String = claudeBundle) throws {
     let info = launcherInfo(plan, claudeInfo: claudeInfo, executable: executable)
     try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
     let script = contents.appendingPathComponent("MacOS/launcher")
-    try Data(launcherScript(executable: executable, dataDir: plan.dataDir).utf8).write(to: script)
+    try Data(launcherScript(executable: executable, dataDir: plan.dataDir, keeper: launcherKeeperExecutable).utf8).write(to: script)
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
     try writeInstanceIcon(base: icon, label: plan.label, color: plan.color, to: contents.appendingPathComponent("Resources/AppIcon.icns"), scratch: scratch)
-    try run("/usr/bin/codesign", ["--force", "--sign", "-", staged.path])
-    try run("/usr/bin/codesign", ["--verify", "--strict", staged.path])
+    try signLauncher(staged)
     try fm.moveItem(at: staged, to: target)
+}
+
+/// Signs the launcher bundle ad hoc and verifies the signature.
+func signLauncher(_ bundle: URL) throws {
+    try run("/usr/bin/codesign", ["--force", "--sign", "-", bundle.path])
+    try run("/usr/bin/codesign", ["--verify", "--strict", bundle.path])
 }
 
 /// Makes the instance real: creates its data directory, builds its launcher, and registers the launcher with
@@ -364,14 +377,19 @@ func instanceSelftest() -> Int {
           ["Claude (Personal)", "/data/personal"])
 
     let tricky = "/tmp/it's \"a\" $HOME `x` \\ dir"
-    let echo = Process(), pipe = Pipe()
-    echo.executableURL = URL(fileURLWithPath: "/bin/sh")
-    echo.arguments = ["-c", launcherScript(executable: "/bin/echo", dataDir: tricky), "sh", "--extra"]
-    echo.standardOutput = pipe
-    try? echo.run()
-    echo.waitUntilExit()
-    check("launcher script passes the data directory and its own arguments through sh unchanged",
-          String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self), "--user-data-dir=\(tricky) --extra\n")
+    func runScript(keeper: String) -> String {
+        let sh = Process(), pipe = Pipe()
+        sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+        sh.arguments = ["-c", launcherScript(executable: "/bin/echo", dataDir: tricky, keeper: keeper), "sh", "--extra"]
+        sh.standardOutput = pipe
+        try? sh.run()
+        sh.waitUntilExit()
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+    let launched = "--user-data-dir=\(tricky) --extra\n"
+    check("launcher script passes the data directory and its own arguments through sh unchanged", runScript(keeper: "/usr/bin/false"), launched)
+    check("launcher script launches Claude when Claude Keeper is gone", runScript(keeper: "/nonexistent/it's gone"), launched)
+    check("launcher script brings a running instance forward instead", runScript(keeper: "/bin/echo"), "is-running \(tricky)\nbring-forward \(tricky)\n")
 
     func procargs(_ argv: [String], _ env: [String]) -> [UInt8] {
         var argc = Int32(argv.count)
