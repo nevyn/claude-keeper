@@ -10,3 +10,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: swift build -c release
       - run: .build/release/claude-keeper selftest
+      - run: .build/release/claude-keeper selftest-setup-window

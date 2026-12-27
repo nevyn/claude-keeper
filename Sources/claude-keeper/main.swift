@@ -799,6 +799,7 @@ func selftest() -> Int32 {
 
 switch CommandLine.arguments.dropFirst().first {
 case "selftest": exit(selftest())
+case "selftest-setup-window": exit(MainActor.assumeIsolated { setupWindowSelftest() })
 case "status":
     let instances = discoverInstances(), running = runningInstances(instances)
     let saved = load([String: Placement].self, from: placementsURL) ?? [:]
@@ -863,6 +864,6 @@ case "snapshot":
     let url = URL(fileURLWithPath: dir)
     MainActor.assumeIsolated { renderSnapshots(to: url); renderChooserSnapshots(to: url); renderDonationReminderSnapshots(to: url); renderAddInstanceSnapshots(to: url) }
 case "help", "--help", "-h":
-    print("usage: claude-keeper [run | status | agent [on | off] | selftest | switch <n> | restore [instance...] | snapshot <dir> | is-running <data dir> | bring-forward <data dir> | check-for-updates | donation-reminder | version]; with no arguments, opens the setup window")
+    print("usage: claude-keeper [run | status | agent [on | off] | selftest | selftest-setup-window | switch <n> | restore [instance...] | snapshot <dir> | is-running <data dir> | bring-forward <data dir> | check-for-updates | donation-reminder | version]; with no arguments, opens the setup window")
 default: MainActor.assumeIsolated { runApp() }
 }

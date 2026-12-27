@@ -393,6 +393,8 @@ struct StepRow<Accessory: View>: View {
 func makeSetupWindow(_ setup: Setup) -> NSWindow {
     let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
+    // ARC owns this window (through AppDelegate when live); AppKit must not release it again on close.
+    window.isReleasedWhenClosed = false
     window.titlebarAppearsTransparent = true
     window.titleVisibility = .hidden
     window.isMovableByWindowBackground = true
@@ -440,7 +442,7 @@ func makeMainMenu(updater: SPUStandardUpdaterController?) -> NSMenu {
 }
 
 @MainActor
-func showSetupWindow() {
+func showSetupWindow() -> NSWindow {
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     app.mainMenu = makeMainMenu(updater: setupUpdater)
@@ -448,6 +450,33 @@ func showSetupWindow() {
     window.center()
     window.makeKeyAndOrderFront(nil)
     app.activate(ignoringOtherApps: true)
+    return window
+}
+
+// MARK: - Window selftest
+
+/// Exercise the same close action as the red close button and Cmd-W, without live setup side effects.
+@MainActor
+func setupWindowSelftest() -> Int32 {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let window = makeSetupWindow(Setup(SetupState.examples[0].state, live: false))
+    guard !window.isReleasedWhenClosed else {
+        print("FAIL setup window must be owned by ARC")
+        return 1
+    }
+    window.orderFrontRegardless()
+    guard window.isVisible else {
+        print("FAIL setup window did not appear")
+        return 1
+    }
+    autoreleasepool { window.performClose(nil) }
+    guard !window.isVisible else {
+        print("FAIL setup window did not close")
+        return 1
+    }
+    print("ok   setup window closes without over-releasing")
+    return 0
 }
 
 // MARK: - Snapshots
