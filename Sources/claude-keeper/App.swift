@@ -9,13 +9,14 @@ func runApp() -> Never {
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.run()
+    withExtendedLifetime(delegate) { app.run() }
     exit(0)
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var launchedForLink = false
     private var finishedLaunching = false
+    private var setupWindow: NSWindow?
     private var linksDuringLaunch: [URL] = []  // a window ordered in before launch finishes lands on no Space
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -31,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Router.shared.becomeRouterProcess()
             }
         } else {
-            MainActor.assumeIsolated { showSetupWindow() }
+            MainActor.assumeIsolated { setupWindow = showSetupWindow() }
         }
     }
 
